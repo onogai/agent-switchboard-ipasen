@@ -1,4 +1,9 @@
 import asyncio
+import base64
+from io import BytesIO
+
+from pypdf import PdfWriter
+from fake_api import ATTACHMENT_URL
 import json
 import re
 from datetime import date, timedelta
@@ -69,7 +74,9 @@ def tool_args(tmp_path) -> dict:
         "authorization_detail": {"authorization_id": "AUT1"}, "pickup_people": {}, "school_services": {},
         "school_history": {}, "textbooks": {}, "tutorships": {}, "access_keys": {}, "scholarships": {},
         "documents_to_sign": {}, "school_info": {}, "school_calendar": {}, "notice_board": {}, "messages": {},
-        "read_message": {"message_id": 100}, "sent_messages": {}, "notifications": {}, "news": {},
+        "read_message": {"message_id": 100},
+        "get_attachment": {"message_id": 100, "attachment_url": ATTACHMENT_URL},
+        "read_attachment": {"message_id": 100, "attachment_url": ATTACHMENT_URL}, "sent_messages": {}, "notifications": {}, "news": {},
         "raw_get": {"path": "faltas/motivos"}, "school_digest": {},
         "mark_digested": {"decisions": [{"id": 100, "outcome": "event", "why": "test"}]},
         "absence_slots": {"child": "Ana", "day": TOMORROW},
@@ -144,7 +151,93 @@ def test_messages_merge_copies_per_child(api):
 def test_read_message_picks_requested_message(api):
     m = call("read_message", {"message_id": 100})
     assert m["subject"] == "Excursión" and m["students"] == ["Ana", "Pablo"]
-    assert m["attachments"] == [{"name": "a.pdf", "url": "https://example.org/a.pdf"}]
+    assert m["attachments"] == [{"name": "a.pdf", "url": ATTACHMENT_URL}]
+
+
+ATTACHMENT_ARGS = {"message_id": 100, "attachment_url": ATTACHMENT_URL}
+
+
+def test_attachment_original_and_text(api):
+    document = call("get_attachment", ATTACHMENT_ARGS)
+    assert document["filename"] == "a.pdf"
+    assert document["mime_type"] == "application/pdf"
+    assert document["size_bytes"] == len(api.attachment_bytes)
+    assert base64.b64decode(document["content_base64"], validate=True) == api.attachment_bytes
+    result = call("read_attachment", ATTACHMENT_ARGS)
+    assert result == {"filename": "a.pdf", "text": "Festival 18 diciembre", "status": "ok", "truncated": False}
+    assert api.attachment_auth == ["Bearer token-1", "Bearer attachment-token"]
+    assert any(p == "mensajeria/descarga-adj-men" and q == {"code": "test"} for _, p, q, _ in api.calls)
+    assert not api.posts("mensajeria/gestion-mensajeria")
+    assert "digest_log" not in json.loads(server.STATE_FILE.read_text())
+
+
+def test_attachment_retry_and_token_renewal(api):
+    api.attachment_unauthorized_once = True
+    assert call("get_attachment", ATTACHMENT_ARGS)["size_bytes"] > 0
+    assert api.attachment_auth == ["Bearer token-1", "Bearer token-1"]
+    assert json.loads(server.STATE_FILE.read_text())["access_token"] == "attachment-token"
+
+
+@pytest.mark.parametrize("url", ["https://example.org/a.pdf",
+    "https://seneca.juntadeandalucia.es/api/public/another?code=test",
+    "http://seneca.juntadeandalucia.es/api/public/mensajeria/descarga-adj-men?code=test"])
+def test_attachment_rejects_unsafe_upstream_url(api, url):
+    api.attachment_url = url
+    with pytest.raises(ToolError, match="Unsupported iPasen attachment URL"):
+        call("get_attachment", {**ATTACHMENT_ARGS, "attachment_url": url})
+    assert not api.attachment_auth
+
+
+def test_attachment_rejects_unlisted_url(api):
+    with pytest.raises(ToolError, match="Attachment not found"):
+        call("get_attachment", {**ATTACHMENT_ARGS, "attachment_url": ATTACHMENT_URL + "other"})
+    assert not api.attachment_auth
+
+
+@pytest.mark.parametrize("status", [302, 401, 403, 404])
+def test_attachment_http_failures(api, status):
+    api.attachment_status = status
+    with pytest.raises(ToolError, match=f"HTTP {status}"):
+        call("get_attachment", ATTACHMENT_ARGS)
+    assert len(api.attachment_auth) == (2 if status == 401 else 1)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_attachment_size_limit(api, stream):
+    api.attachment_bytes = b"x" * (server.MAX_ATTACHMENT_BYTES + 1)
+    api.attachment_stream = stream
+    with pytest.raises(ToolError, match="1 MiB"):
+        call("get_attachment", ATTACHMENT_ARGS)
+
+
+def test_attachment_rejects_invalid_filename(api):
+    api.attachment_name = "../a.pdf"
+    with pytest.raises(ToolError, match="Invalid attachment filename"):
+        call("get_attachment", ATTACHMENT_ARGS)
+    assert not api.attachment_auth
+
+
+def test_attachment_text_statuses(api, monkeypatch):
+    monkeypatch.setattr(server, "MAX_ATTACHMENT_TEXT", 8)
+    result = call("read_attachment", ATTACHMENT_ARGS)
+    assert result["text"] == "Festival" and result["truncated"] is True
+    writer = PdfWriter()
+    writer.add_blank_page(width=100, height=100)
+    output = BytesIO()
+    writer.write(output)
+    api.attachment_bytes = output.getvalue()
+    assert call("read_attachment", ATTACHMENT_ARGS)["status"] == "no_extractable_text"
+    api.attachment_bytes = b"broken pdf"
+    assert call("read_attachment", ATTACHMENT_ARGS)["status"] == "extraction_failed"
+    api.attachment_name = "a.png"
+    api.attachment_mime = "image/png"
+    assert call("read_attachment", ATTACHMENT_ARGS)["status"] == "unsupported_format"
+
+
+def test_attachment_rejects_api_error_payload(api):
+    api.attachment_mime = "application/json"
+    with pytest.raises(ToolError, match="unexpected response type"):
+        call("get_attachment", ATTACHMENT_ARGS)
 
 
 def test_grades_include_criteria(api):

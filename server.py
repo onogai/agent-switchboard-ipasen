@@ -19,7 +19,9 @@ import secrets
 import time
 import unicodedata
 from datetime import date, timedelta
+from io import BytesIO
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 from mcp.server.fastmcp import FastMCP
@@ -152,14 +154,18 @@ def _token_login(code_2fa: str = "", trust_device: bool = True) -> dict:
     raise RuntimeError(f"Login rejected ({error.get('status', r.status_code)}): {error.get('detail') or body.get('message')}")
 
 
-def _request(method: str, path: str, params: dict | None = None, retry: bool = True, **body):
+def _access_token() -> str:
     token = _load_state().get("access_token")
     if not token:
         result = _token_login()
         if not result["ok"]:
             raise RuntimeError(f"2FA code required (sent to {result.get('sent_to')}): use login(code=...)")
         token = _load_state()["access_token"]
+    return token
 
+
+def _request(method: str, path: str, params: dict | None = None, retry: bool = True, **body):
+    token = _access_token()
     params = {k: v for k, v in (params or {}).items() if v is not None and v != ""}
     r = _client.request(method, path, params=params, headers={"Authorization": f"Bearer {token}"}, **body)
     if renewed := r.headers.get("token-renew"):
@@ -658,6 +664,122 @@ def read_message(message_id: int) -> dict:
         "text": _text(m.get("body_message", "")),
         "attachments": [{"name": a.get("attachmentName") or a.get("name"), "url": a.get("url")} for a in m.get("attachments", [])],
     }
+
+
+MAX_ATTACHMENT_BYTES = 1024 * 1024
+MAX_ATTACHMENT_TEXT = 40_000
+MAX_ATTACHMENT_PAGES = 50
+
+
+def _download_attachment(message_id: int, attachment_url: str) -> tuple[str, str, bytes]:
+    """Resolve the current message's attachment before sending credentials to its endpoint."""
+    attachment = next((a for a in read_message(message_id)["attachments"]
+                       if a["url"] and a["url"] == attachment_url), None)
+    if attachment is None:
+        raise ValueError("Attachment not found in this message; use read_message()")
+    url = urlsplit(attachment_url)
+    if (url.scheme != "https" or url.netloc != urlsplit(BASE_URL).netloc
+            or url.path != "/api/public/mensajeria/descarga-adj-men"
+            or not url.query or url.fragment):
+        raise ValueError("Unsupported iPasen attachment URL")
+
+    filename = attachment["name"]
+    if (not isinstance(filename, str) or not filename.strip() or filename in (".", "..")
+            or "/" in filename or "\\" in filename or any(ord(c) < 32 or ord(c) == 127 for c in filename)
+            or len(filename.encode("utf-8")) > 255):
+        raise ValueError("Invalid attachment filename")
+
+    # Preserve the signed query exactly; never follow redirects carrying credentials.
+    # Stream to bound decoded bytes even when Content-Length is absent or inaccurate.
+    for attempt in range(2):
+        token = _access_token()
+        try:
+            with _client.stream("GET", attachment_url, headers={"Authorization": f"Bearer {token}"},
+                                follow_redirects=False) as response:
+                if renewed := response.headers.get("token-renew"):
+                    _save_state(access_token=renewed)
+                if response.status_code == 401 and attempt == 0:
+                    _save_state(access_token=None)
+                    continue
+                if response.status_code != 200:
+                    raise RuntimeError(f"Attachment download failed (HTTP {response.status_code})")
+                mime_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+                if mime_type in ("text/html", "application/json", "application/problem+json"):
+                    raise RuntimeError("Attachment endpoint returned an unexpected response type")
+                length = response.headers.get("content-length", "")
+                if length.isdigit() and int(length) > MAX_ATTACHMENT_BYTES:
+                    raise ValueError("Attachment exceeds the 1 MiB download limit")
+                content = bytearray()
+                for chunk in response.iter_bytes(chunk_size=64 * 1024):
+                    if len(content) + len(chunk) > MAX_ATTACHMENT_BYTES:
+                        raise ValueError("Attachment exceeds the 1 MiB download limit")
+                    content.extend(chunk)
+                if not content:
+                    raise RuntimeError("Attachment download returned an empty file")
+                return filename, mime_type or "application/octet-stream", bytes(content)
+        except httpx.HTTPError:
+            raise RuntimeError("Attachment download failed (transport error)") from None
+    raise RuntimeError("Attachment authorization failed")
+
+
+@mcp.tool(annotations=READ_ONLY)
+def get_attachment(message_id: int, attachment_url: str) -> dict:
+    """Download an original message attachment (max 1 MiB). For deterministic file transfer,
+    not LLM analysis. Use read_attachment for PDF text.
+
+    Args:
+        message_id: id returned by messages
+        attachment_url: exact URL returned by read_message for this message
+    """
+    filename, mime_type, content = _download_attachment(message_id, attachment_url)
+    return {"filename": filename, "mime_type": mime_type, "size_bytes": len(content),
+            "content_base64": base64.b64encode(content).decode("ascii")}
+
+
+@mcp.tool(annotations=READ_ONLY)
+def read_attachment(message_id: int, attachment_url: str) -> dict:
+    """Extract bounded text from a message PDF; no OCR or original bytes in the result.
+
+    Args:
+        message_id: id returned by messages
+        attachment_url: exact URL returned by read_message for this message
+    """
+    filename, mime_type, content = _download_attachment(message_id, attachment_url)
+    result = {"filename": filename, "text": "", "status": "unsupported_format", "truncated": False}
+    if not (mime_type == "application/pdf" or filename.lower().endswith(".pdf")
+            or content.startswith(b"%PDF-")):
+        return result
+
+    from pypdf import PdfReader
+
+    try:
+        reader = PdfReader(BytesIO(content))
+        if reader.is_encrypted:
+            return {**result, "status": "encrypted_pdf"}
+        pages = len(reader.pages)
+        parts = []
+        remaining = MAX_ATTACHMENT_TEXT
+        truncated = pages > MAX_ATTACHMENT_PAGES
+        for i in range(min(pages, MAX_ATTACHMENT_PAGES)):
+            page_text = (reader.pages[i].extract_text() or "").strip()
+            if not page_text:
+                continue
+            separator = "\n\n" if parts else ""
+            piece = separator + page_text
+            parts.append(piece[:remaining])
+            if len(piece) > remaining:
+                truncated = True
+                break
+            remaining -= len(piece)
+            if remaining == 0:
+                truncated = truncated or i + 1 < pages
+                break
+        text = "".join(parts)
+        return {**result, "text": text, "status": "ok" if text else "no_extractable_text",
+                "truncated": truncated}
+    except Exception:
+        # Parser diagnostics must not leak the private document or signed URL.
+        return {**result, "status": "extraction_failed"}
 
 
 @mcp.tool(annotations=READ_ONLY)

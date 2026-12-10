@@ -28,7 +28,11 @@ containers via the host LAN address.
 
 Register as an untrusted Streamable HTTP upstream. Approve only required read tools
 and optionally the local digest checkpoint tool `mark_digested`. Do not grant
-login/logout or school mutation tools to agents. Never expose this unauthenticated
+login/logout or school mutation tools to agents. Grant `read_attachment` to agents that need
+PDF text; reserve `get_attachment` for deterministic file-forwarding profiles. A 1 MiB file
+expands to about 1.34 MiB of Base64 before MCP overhead. Check Gateway/Executor limits and
+artifact retention before enabling binary transfer. Real-account download and end-to-end
+transfer tests remain pending. Never expose this unauthenticated
 endpoint to the internet or a public-data runner. Keep access and logs private:
 messages may contain children's personal data and credentials.
 

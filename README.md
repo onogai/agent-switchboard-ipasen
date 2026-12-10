@@ -254,6 +254,7 @@ Advice for keeping agents safe: [CLIENTS.md](CLIENTS.md).
 | `schedule` | weekly timetable by day (`day` filter, English or Spanish) |
 | `absences` / `absence_notices` | absences recorded by the school / absences reported by the family |
 | `messages` / `read_message` | inbox (merged per child; `unread_only`, `child`, `search`) / full text and attachments |
+| `get_attachment` / `read_attachment` | original file as bounded Base64 JSON (deterministic clients) / extracted PDF text with explicit status and truncation |
 | `sent_messages`, `notifications`, `news` | sent box, automatic notifications, general announcements |
 | `upcoming_events` / `school_calendar` | agenda (holidays, trips, exams) / official school calendar |
 | `tutor` | class tutor, family office hours, teaching team |
@@ -323,6 +324,17 @@ Known server quirks:
 - `mensajeria/get-conversaciones` returns the whole conversation with a sender (10 per page,
   oldest first); `read_message` picks the requested message from it.
 - "Administrador PASEN" notices are regenerated on every request and keep no read state.
+
+## Message attachments
+
+Use `read_message(message_id)` to obtain the exact attachment URL. Pass it with the same
+message ID to `get_attachment` (original bytes, standard Base64) or `read_attachment`
+(PDF text only). Both tools use the authenticated iPasen download endpoint, do not follow
+redirects, and do not alter the message or digest checkpoint. Files are limited to 1 MiB
+before Base64 encoding; PDF extraction examines at most 50 pages and returns at most 40,000
+characters. Scanned/empty, encrypted, unsupported and malformed PDFs have explicit status
+values; no OCR. Prefer the text tool for AI agents and the binary tool only for deterministic
+file forwarding; do not include original document bytes in LLM input or logs.
 
 ## Tests
 

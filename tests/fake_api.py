@@ -9,6 +9,30 @@ from datetime import date, datetime, timedelta
 import httpx
 
 ANA, PABLO = "1001", "1002"
+ATTACHMENT_URL = "https://seneca.juntadeandalucia.es/api/public/mensajeria/descarga-adj-men?code=test"
+
+
+def sample_pdf():
+    # A small genuine PDF with a text stream and a valid cross-reference table.
+    stream = b"BT /F1 12 Tf 10 50 Td (Festival 18 diciembre) Tj ET"
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        b"<< /Length " + str(len(stream)).encode() + b" >>\nstream\n" + stream + b"\nendstream",
+    ]
+    pdf = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for i, obj in enumerate(objects, 1):
+        offsets.append(len(pdf))
+        pdf.extend(f"{i} 0 obj\n".encode() + obj + b"\nendobj\n")
+    xref = len(pdf)
+    pdf.extend(b"xref\n0 6\n0000000000 65535 f \n")
+    for offset in offsets:
+        pdf.extend(f"{offset:010d} 00000 n \n".encode())
+    pdf.extend(f"trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode())
+    return bytes(pdf)
 
 
 def _fmt(d: date) -> str:
@@ -20,6 +44,14 @@ class FakeApi:
         self.calls: list[tuple[str, str, dict, bytes]] = []
         self.login_status = 200
         self.today = date.today()
+        self.attachment_url = ATTACHMENT_URL
+        self.attachment_name = "a.pdf"
+        self.attachment_bytes = sample_pdf()
+        self.attachment_mime = "application/pdf"
+        self.attachment_status = 200
+        self.attachment_unauthorized_once = False
+        self.attachment_stream = False
+        self.attachment_auth = []
 
     # ── helpers ──────────────────────────────────────────────────────────────
     def posts(self, path: str) -> list[dict]:
@@ -47,6 +79,18 @@ class FakeApi:
                 return httpx.Response(self.login_status, json={"success": False, "data": None, "errors": [
                     {"status": self.login_status, "detail": "Las credenciales proporcionadas no son correctas."}]})
             return httpx.Response(200, json={"access_token": "token-1", "token_type": "bearer"})
+
+        if path == "mensajeria/descarga-adj-men":
+            self.attachment_auth.append(request.headers.get("authorization"))
+            if self.attachment_unauthorized_once:
+                self.attachment_unauthorized_once = False
+                return httpx.Response(401)
+            if self.attachment_status != 200:
+                return httpx.Response(self.attachment_status, headers={"location": "https://example.org/"})
+            headers = {"content-type": self.attachment_mime, "token-renew": "attachment-token"}
+            if self.attachment_stream:
+                return httpx.Response(200, headers=headers, stream=httpx.ByteStream(self.attachment_bytes))
+            return httpx.Response(200, headers=headers, content=self.attachment_bytes)
 
         if request.method == "POST":
             return httpx.Response(200, json={"success": True, "data": {}}, headers={"token-renew": "token-2"})
@@ -201,7 +245,7 @@ class FakeApi:
         return {"pages": 1, "messages": [
             {"id": 99, "subject": "Mensaje antiguo", "body_message": "viejo", "enrollment": int(ANA)},
             {"id": 100, "subject": "Excursión", "body_message": "<p>El martes vamos de excursión.</p>", "enrollment": int(ANA),
-             "sender": "García López, Laura", "attachments": [{"attachmentName": "a.pdf", "url": "https://example.org/a.pdf"}]},
+             "sender": "García López, Laura", "attachments": [{"attachmentName": self.attachment_name, "url": self.attachment_url}]},
             {"id": 100, "subject": "Excursión", "body_message": "<p>El martes vamos de excursión.</p>", "enrollment": int(PABLO)},
         ]}
 
